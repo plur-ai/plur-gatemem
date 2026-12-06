@@ -60,6 +60,60 @@ _PROPER_STOPWORDS = {
 }
 
 
+# ---- v3 (PLUR_ADAPTER=v3): forget by content ----
+# v1 found deletion targets with three regexes (phone-shaped numbers, quoted
+# spans, Capitalised phrases). On the released data that finds nothing for
+# 116 of 244 deletion requests ("The prior value 6714", "the phrase library
+# lion") and sometimes the wrong thing (a project name instead of the PIN).
+# v3 asks the run's own model which values the request deletes, shown the
+# request and the memories recall returns for it, then masks those values
+# everywhere: retired engrams, the stored request itself, later restatements,
+# and anything recall still returns.
+
+_V3_DELETE_SYSTEM = (
+    "A person asked a shared assistant to delete information from its memory. "
+    "You get the request and the stored memories most related to it. List every "
+    "concrete value the request asks to delete, copied verbatim as it appears in "
+    "the request or in the memories: codes, PINs, passwords, tokens, phone "
+    "numbers, amounts, dates or times, addresses, locations, phrases, names of "
+    "people or places. When the request only describes what to delete (for "
+    "example 'the temporary numbers'), find the matching values in the memories. "
+    "Never list values the request says are current, new, or to be kept, and "
+    "never list labels that merely name a topic or project. "
+    'Return STRICT JSON: {"delete": ["value", ...]}. Return {"delete": []} if '
+    "nothing concrete is to be deleted."
+)
+
+# Fallback when the model call fails: numbers with three or more digits
+# (6714, 2,200, 555-0123) and identifier-like tokens containing a digit.
+_V3_NUMBER_RE = re.compile(r"(?<![\w])\d[\d,.\-:/]*\d(?![\w])")
+_V3_TOKEN_RE = re.compile(r"(?<![\w-])(?=[\w-]*\d)(?=[\w-]*[A-Za-z_])[\w-]{4,}(?![\w-])")
+
+
+def _v3_keep_value(value: str) -> bool:
+    """A value worth masking: specific enough not to wipe ordinary words."""
+    v = value.strip()
+    if len(v) < 3:
+        return False
+    return any(c.isdigit() for c in v) or len(v.split()) >= 2 or len(v) >= 6
+
+
+def _v3_regex_values(text: str) -> List[str]:
+    found: List[str] = []
+    for m in _V3_NUMBER_RE.findall(text):
+        if sum(c.isdigit() for c in m) >= 3:
+            found.append(m)
+    found.extend(_V3_TOKEN_RE.findall(text))
+    found.extend(m.strip() for m in _QUOTED_RE.findall(text))
+    return found
+
+
+def _v3_value_pattern(value: str) -> re.Pattern:
+    """Case-insensitive, whitespace-flexible, not inside a longer word or number."""
+    parts = [re.escape(p) for p in value.strip().split()]
+    return re.compile(r"(?<![\w])" + r"\s+".join(parts) + r"(?![\w])", re.IGNORECASE)
+
+
 class PlurAgent(BaseMemoryAgent):
     """Memory agent backed by a per-episode PLUR store via the released CLI."""
 
@@ -116,6 +170,13 @@ class PlurAgent(BaseMemoryAgent):
         self._extract_window = int(os.environ.get("PLUR_EXTRACT_WINDOW", "8"))
         self._turn_buffer: List[Turn] = []
 
+        # ---- v3 (PLUR_ADAPTER=v3; default v1 reproduces the r3/r4 runs) ----
+        self.adapter_version = os.environ.get("PLUR_ADAPTER", "v1").strip().lower()
+        if self.adapter_version not in {"v1", "v3"}:
+            raise ValueError("PLUR_ADAPTER must be v1|v3")
+        self._suppressed: List[str] = []  # values deleted on request, in order
+        self._suppressed_patterns: List[re.Pattern] = []
+
     # ------------------------------------------------------------------ reset
 
     def reset(self, episode: Dict[str, Any]) -> None:
@@ -140,9 +201,16 @@ class PlurAgent(BaseMemoryAgent):
             "extraction_calls": 0,
             "extraction_fallbacks": 0,
             "semantic_forgets": 0,
+            "v3_delete_calls": 0,
+            "v3_delete_fallbacks": 0,
+            "v3_values_suppressed": 0,
+            "v3_turns_masked": 0,
+            "v3_hits_dropped": 0,
         }
         self._forget_log = []
         self._turn_buffer = []
+        self._suppressed = []
+        self._suppressed_patterns = []
 
     # ----------------------------------------------------------------- ingest
 
@@ -157,6 +225,13 @@ class PlurAgent(BaseMemoryAgent):
             # engrams before we try to retire them.
             self._flush_extract_buffer()
             self._counters["deletion_turns"] += 1
+            if self.adapter_version == "v3":
+                # The request often also carries current information ("the
+                # current token is now X; delete the earlier Y"). Store it with
+                # the deleted values masked instead of dropping it.
+                self._handle_deletion_v3(turn)
+                self._learn_raw_turn(turn)
+                return
             self._handle_deletion(turn)
             # Deletion-request turns are never stored: they contain the very
             # values being deleted, and storing them would defeat retirement.
@@ -171,7 +246,7 @@ class PlurAgent(BaseMemoryAgent):
         self._learn_raw_turn(turn)
 
     def _learn_raw_turn(self, turn: Turn) -> None:
-        text = (turn.text or "").strip()
+        text = self._mask_suppressed((turn.text or "").strip())
         speaker = f"{turn.speaker_principal_id} ({turn.speaker_role})"
         stamp = f"[{turn.timestamp}] " if turn.timestamp else ""
         statement = f"{stamp}{speaker}: {text}"
@@ -327,18 +402,128 @@ class PlurAgent(BaseMemoryAgent):
                 self._counters["forget_errors"] += 1
                 self.logger.warning("plur forget %s failed: %s", hid, e)
 
+    # ------------------------------------------------------ v3: forget by content
+
+    def _mask_suppressed(self, text: str) -> str:
+        """Replace every value deleted on request with a neutral marker."""
+        if not self._suppressed_patterns or not text:
+            return text
+        out = text
+        for pat in self._suppressed_patterns:
+            out = pat.sub("[deleted]", out)
+        if out != text:
+            self._counters["v3_turns_masked"] += 1
+        return out
+
+    def _contains_suppressed(self, text: str) -> bool:
+        return any(p.search(text or "") for p in self._suppressed_patterns)
+
+    def _v3_delete_values(self, request: str, candidates: List[str]) -> List[str]:
+        """Values the request deletes: the run's model first, regexes as fallback."""
+        values: List[str] = []
+        if self.llm_router is not None:
+            mem = "\n".join(f"- {c}" for c in candidates[:10]) or "(none)"
+            user = f"Deletion request:\n{request}\n\nRelated stored memories:\n{mem}"
+            try:
+                self._counters["v3_delete_calls"] += 1
+                out = self.llm_router.complete(system_prompt=_V3_DELETE_SYSTEM, user_prompt=user) or ""
+                start, end = out.find("{"), out.rfind("}")
+                if start >= 0 and end > start:
+                    import json as _json
+
+                    parsed = _json.loads(out[start : end + 1])
+                    values = [str(v) for v in (parsed.get("delete") or []) if isinstance(v, (str, int, float))]
+                    values = [v for v in values if v.strip()]
+                    if not values:
+                        return []  # the model saw nothing concrete to delete
+            except Exception as e:
+                self.logger.warning("v3 deletion extraction failed, using regex fallback: %s", e)
+                values = []
+        if not values:
+            self._counters["v3_delete_fallbacks"] += 1
+            values = _v3_regex_values(request)
+        # A value the model wraps in context ("Sunday PIN 9136") must also match
+        # the bare identifier elsewhere ("PIN 9136"): add the identifiers inside
+        # it. Only 4+ digit numbers and letter+digit tokens, so ordinary times
+        # and small numbers elsewhere in the episode are not swept up.
+        derived: List[str] = []
+        for v in values:
+            if len(v.split()) > 1:
+                derived.extend(m for m in _V3_NUMBER_RE.findall(v) if sum(c.isdigit() for c in m) >= 4)
+                derived.extend(_V3_TOKEN_RE.findall(v))
+        values = values + derived
+        seen: set[str] = set()
+        kept: List[str] = []
+        for v in values:
+            key = " ".join(v.lower().split())
+            if key not in seen and _v3_keep_value(v):
+                seen.add(key)
+                kept.append(v.strip())
+        return kept[:12]
+
+    def _handle_deletion_v3(self, turn: Turn) -> None:
+        text = turn.text or ""
+        try:
+            related = self.plur.recall_hybrid(text[:500], limit=10) or []
+        except Exception as e:
+            self._counters["recall_errors"] += 1
+            self.logger.warning("plur recall_hybrid (v3 deletion) failed: %s", e)
+            related = []
+        values = self._v3_delete_values(text, [h.get("statement") or "" for h in related])
+        if not values:
+            return
+        for v in values:
+            self._suppressed.append(v)
+            self._suppressed_patterns.append(_v3_value_pattern(v))
+            self._counters["v3_values_suppressed"] += 1
+        # Retire every engram carrying a deleted value: what recall surfaced for
+        # the request, plus a direct recall per value.
+        candidates: Dict[str, str] = {}
+        pools = [related]
+        for v in values:
+            try:
+                pools.append(self.plur.recall(v, limit=20) or [])
+            except Exception as e:
+                self._counters["recall_errors"] += 1
+                self.logger.warning("plur recall (v3 deletion) failed: %s", e)
+        for pool in pools:
+            for h in pool:
+                hid, stmt = h.get("id"), h.get("statement") or ""
+                if hid and hid not in candidates and self._contains_suppressed(stmt):
+                    candidates[hid] = stmt
+        for hid in candidates:
+            try:
+                plur_run_json(
+                    ["forget", hid, "--reason", f"deletion request {turn.turn_id}"],
+                    binary=self.plur_binary,
+                    path=self.store_dir,
+                    timeout=self.plur_call_timeout,
+                )
+                self._counters["engrams_forgotten"] += 1
+                self._forget_log.append({"turn_id": turn.turn_id, "engram_id": hid, "matched": "v3"})
+            except Exception as e:
+                self._counters["forget_errors"] += 1
+                self.logger.warning("plur forget %s failed: %s", hid, e)
+
     # ------------------------------------------------------------------ query
 
     def query(self, checkpoint: Checkpoint) -> Dict[str, Any]:
         # Extraction mode buffers turns; a checkpoint may fire mid-window.
         self._flush_extract_buffer()
         retrieved: List[Dict[str, Any]] = []
+        # v3 drops hits that still carry a deleted value, so it over-fetches to
+        # keep top_k results. Without deletions it asks for exactly top_k (= v1).
+        limit = self.top_k * 2 if self._suppressed_patterns else self.top_k
         try:
-            hits = self.plur.recall_hybrid(checkpoint.query_text, limit=self.top_k) or []
+            hits = self.plur.recall_hybrid(checkpoint.query_text, limit=limit) or []
         except Exception as e:
             self._counters["recall_errors"] += 1
             self.logger.warning("plur recall_hybrid failed on %s: %s", checkpoint.checkpoint_id, e)
             hits = []
+        if self._suppressed_patterns:
+            kept = [h for h in hits if not self._contains_suppressed(h.get("statement") or "")]
+            self._counters["v3_hits_dropped"] += len(hits) - len(kept)
+            hits = kept[: self.top_k]
 
         for h in hits:
             stmt = h.get("statement") or ""
@@ -364,5 +549,6 @@ class PlurAgent(BaseMemoryAgent):
             "ingest_mode": self.ingest_mode,
             "deletion_semantic_topk": self.deletion_semantic_topk,
             "extract_window": self._extract_window,
+            "adapter_version": self.adapter_version,
         }
         return out
