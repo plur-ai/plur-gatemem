@@ -28,7 +28,7 @@ cd "$REPO"
 export PLUR_CLI
 "$HERE/preflight_plur.sh"
 
-echo "[r4] plur $("$PLUR_CLI" --version) · sdk $(.venv/bin/python -c 'import importlib.metadata as m; print(m.version("plur-ai"))')"
+echo "[r4] plur $("$PLUR_CLI" --version) · sdk $(.venv/bin/python -c 'import importlib.metadata as m, plur_ai, os; print(m.packages_distributions().get("plur_ai", ["?"])[0] + " " + m.version(m.packages_distributions().get("plur_ai", ["plur-ai"])[0]))')"
 
 balance() {
   curl -s -m 15 -H "Authorization: Bearer $OPENROUTER_API_KEY" https://openrouter.ai/api/v1/credits \
