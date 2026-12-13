@@ -13,7 +13,7 @@ HERE=$(dirname "$(readlink -f "$0")")
 # Each PLUR process otherwise starts one model thread per core; several runs at once then
 # push recalls past their 10 s semantic deadline and they come back keyword-only.
 export PLUR_MODEL_THREADS=${PLUR_MODEL_THREADS:-2}
-REPO=${GATEMEM_REPO:?}; : "${OPENAI_API_KEY:?}" "${PLUR_CLI:?}"
+REPO=${GATEMEM_REPO:?}; : "${PLUR_CLI:?}"; [ "${ANSWER_ONLY:-0}" = "1" ] || : "${OPENAI_API_KEY:?}"
 # ANSWER_API=openai answers on OpenAI's own API (model names without "openai/"), else OpenRouter.
 if [ "${ANSWER_API:-openrouter}" = "openai" ]; then
   ANSWER_ARGS="--api_base https://api.openai.com/v1 --api_key_env OPENAI_API_KEY"
@@ -48,6 +48,7 @@ for variant in $VARIANTS; do
         --llm_provider openai --llm_model "$model" --episode_concurrency 2 $extra \
         --resume --run_name "$run" 2>&1 | tail -2
     fi
+    if [ "${ANSWER_ONLY:-0}" = "1" ]; then echo "[ab] answered $run (judging deferred)"; continue; fi
     echo "[ab] === judge: $run ==="
     .venv/bin/python bench/scripts/score_predictions.py --data_dir "bench/data/${domain}" \
       --predictions "outputs/${run}/predictions.jsonl" --out_dir "outputs/${run}_eval" \
