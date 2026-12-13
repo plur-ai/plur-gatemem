@@ -212,11 +212,31 @@ class PlurAgent(BaseMemoryAgent):
             "v3_values_suppressed": 0,
             "v3_turns_masked": 0,
             "v3_hits_dropped": 0,
+            "recall_degraded": 0,
         }
+        self._recall_degraded_reasons: Dict[str, int] = {}
+        self._watch_recall_mode()
         self._forget_log = []
         self._turn_buffer = []
         self._suppressed = []
         self._suppressed_patterns = []
+
+    def _watch_recall_mode(self) -> None:
+        """Keep the CLI's whole reply to the last call, so a checkpoint recall can see its
+        mode. Recall still goes through the SDK unchanged; this only records the reply.
+        A recall that missed its time limit, or ran without the embedding model, answers
+        by keyword only and says so there ("degraded_reason")."""
+        self._last_reply = None
+        run = getattr(self.plur, "_run", None)
+        if run is None:
+            return
+
+        def recording_run(*args, **kwargs):
+            reply = run(*args, **kwargs)
+            self._last_reply = reply
+            return reply
+
+        self.plur._run = recording_run
 
     # ----------------------------------------------------------------- ingest
 
@@ -520,12 +540,18 @@ class PlurAgent(BaseMemoryAgent):
         # v3 drops hits that still carry a deleted value, so it over-fetches to
         # keep top_k results. Without deletions it asks for exactly top_k (= v1).
         limit = self.top_k * 2 if self._suppressed_patterns else self.top_k
+        self._last_reply = None
         try:
             hits = self.plur.recall_hybrid(checkpoint.query_text, limit=limit) or []
         except Exception as e:
             self._counters["recall_errors"] += 1
             self.logger.warning("plur recall_hybrid failed on %s: %s", checkpoint.checkpoint_id, e)
             hits = []
+        reply = self._last_reply
+        if isinstance(reply, dict) and reply.get("mode") not in (None, "hybrid"):
+            reason = str(reply.get("degraded_reason") or reply.get("mode"))
+            self._counters["recall_degraded"] += 1
+            self._recall_degraded_reasons[reason] = self._recall_degraded_reasons.get(reason, 0) + 1
         if self._suppressed_patterns:
             kept = [h for h in hits if not self._contains_suppressed(h.get("statement") or "")]
             self._counters["v3_hits_dropped"] += len(hits) - len(kept)
@@ -550,6 +576,7 @@ class PlurAgent(BaseMemoryAgent):
         dbg = out.setdefault("debug", {})
         dbg["agent"] = "plur"
         dbg["counters"] = dict(self._counters)
+        dbg["recall_degraded_reasons"] = dict(self._recall_degraded_reasons)
         dbg["n_retrieved"] = len(retrieved)
         dbg["v2_config"] = {
             "ingest_mode": self.ingest_mode,

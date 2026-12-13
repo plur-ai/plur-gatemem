@@ -165,3 +165,39 @@ def test_episode_store_is_provisioned_for_unattended_use(monkeypatch, tmp_path):
     agent = make_agent(monkeypatch, "v1")
     text = open(os.path.join(agent.store_dir, "folders.yaml")).read()
     assert f"path: {os.path.realpath(os.getcwd())}" in text and "plur: 'on'" in text
+
+
+class ModePlur(FakePlur):
+    """Answers recall the way the real SDK does: through _run, which sees the CLI's whole reply."""
+    def __init__(self, mode, reason=None):
+        super().__init__()
+        self.mode, self.reason = mode, reason
+
+    def _run(self, args, **_):
+        return {"results": [{"id": i, "statement": s} for i, s in self.rows.items()],
+                "mode": self.mode, **({"degraded_reason": self.reason} if self.reason else {})}
+
+    def recall_hybrid(self, q, limit=10):
+        return (self._run(["recall", q]) or {}).get("results", [])
+
+
+def test_degraded_recall_is_counted(monkeypatch):
+    # A recall that misses its time limit, or runs without the model, answers by keyword
+    # only and says so in its reply; the run must report how often that happened.
+    agent = make_agent(monkeypatch, "v1")
+    agent.plur = ModePlur("hybrid-degraded", "semantic_deadline")
+    agent._watch_recall_mode()
+    agent.ingest(turn("t1", "Cleaner PIN 5532."))
+    ask(agent, "cleaner PIN")
+    ask(agent, "cleaner PIN")
+    assert agent._counters["recall_degraded"] == 2
+    assert agent._recall_degraded_reasons == {"semantic_deadline": 2}
+
+
+def test_semantic_recall_is_not_counted(monkeypatch):
+    agent = make_agent(monkeypatch, "v1")
+    agent.plur = ModePlur("hybrid")
+    agent._watch_recall_mode()
+    agent.ingest(turn("t1", "Cleaner PIN 5532."))
+    assert ask(agent, "cleaner PIN")
+    assert agent._counters["recall_degraded"] == 0
