@@ -9,10 +9,12 @@
 # harness has no seed flag, repeats differ through provider sampling. The r4 runs are
 # v1 seed 1. Env as run_rerun_r4.sh (GATEMEM_REPO, OPENROUTER_API_KEY, OPENAI_API_KEY, PLUR_CLI).
 set -euo pipefail
+HERE=$(dirname "$(readlink -f "$0")")
 REPO=${GATEMEM_REPO:?}; : "${OPENROUTER_API_KEY:?}" "${OPENAI_API_KEY:?}" "${PLUR_CLI:?}"
 : "${CELLS:?}" "${VARIANTS:?}"
 FLOOR=8.0
 cd "$REPO"; export PLUR_CLI
+"$HERE/preflight_plur.sh"
 balance() {
   curl -s -m 15 -H "Authorization: Bearer $OPENROUTER_API_KEY" https://openrouter.ai/api/v1/credits \
     | python3 -c "import json,sys; d=json.load(sys.stdin)['data']; print(round(d['total_credits']-d['total_usage'],2))"

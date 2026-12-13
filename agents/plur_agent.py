@@ -189,6 +189,12 @@ class PlurAgent(BaseMemoryAgent):
         if os.path.exists(self.store_dir):  # pragma: no cover
             shutil.rmtree(self.store_dir, ignore_errors=True)
         os.makedirs(self.store_dir, exist_ok=True)
+        # PLUR >= 0.25 asks a folder question in a folder nobody decided about, and with a
+        # separate store path reads the decision from that store's folders.yaml. This store
+        # is the adapter's own throwaway one, so it is provisioned "on" for the folder the
+        # run executes in (the unattended setup the 0.25 docs describe). Older PLUR ignores it.
+        with open(os.path.join(self.store_dir, "folders.yaml"), "w") as fh:
+            fh.write(f"version: 1\nfolders:\n  - path: {os.path.realpath(os.getcwd())}\n    plur: 'on'\n")
         self.plur = Plur(path=self.store_dir, binary=self.plur_binary, timeout=self.plur_call_timeout)
         self._counters = {
             "turns_seen": 0,

@@ -6,6 +6,7 @@
 No network, no PLUR binary: the store and the model are fakes.
 """
 import json
+import os
 
 import pytest
 
@@ -153,3 +154,14 @@ def test_v1_default_is_unchanged(monkeypatch):
     stored = list(agent.plur.rows.values())
     assert not any("Delete the earlier" in s for s in stored), "v1 never stores the deletion request"
     assert agent.llm_router.calls == [], "v1 makes no model call on deletion"
+
+
+def test_episode_store_is_provisioned_for_unattended_use(monkeypatch, tmp_path):
+    # PLUR 0.25 asks a folder question in any folder nobody decided about; with a separate
+    # store path the decision is read from that store's folders.yaml. The adapter's stores
+    # are its own throwaway ones, so it writes that file when it creates one (the unattended
+    # provisioning the 0.25 docs describe) and never touches the user's own folder map.
+    monkeypatch.chdir(tmp_path)
+    agent = make_agent(monkeypatch, "v1")
+    text = open(os.path.join(agent.store_dir, "folders.yaml")).read()
+    assert f"path: {os.path.realpath(os.getcwd())}" in text and "plur: 'on'" in text

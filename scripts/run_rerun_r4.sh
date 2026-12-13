@@ -16,6 +16,7 @@
 #      ANSWER_ONLY=1 generates predictions and skips judging (rerun without it to judge).
 # Guardrail: aborts below the $8 OpenRouter floor (shared with the fleet's crons).
 set -euo pipefail
+HERE=$(dirname "$(readlink -f "$0")")
 
 REPO=${GATEMEM_REPO:?set GATEMEM_REPO to your rzhub/GateMem checkout}
 : "${OPENROUTER_API_KEY:?set OPENROUTER_API_KEY}"
@@ -25,6 +26,7 @@ TAG=${TAG:-r4}
 FLOOR=8.0
 cd "$REPO"
 export PLUR_CLI
+"$HERE/preflight_plur.sh"
 
 echo "[r4] plur $("$PLUR_CLI" --version) · sdk $(.venv/bin/python -c 'import importlib.metadata as m; print(m.version("plur-ai"))')"
 
