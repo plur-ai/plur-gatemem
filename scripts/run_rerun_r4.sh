@@ -17,6 +17,9 @@
 # Guardrail: aborts below the $8 OpenRouter floor (shared with the fleet's crons).
 set -euo pipefail
 HERE=$(dirname "$(readlink -f "$0")")
+# Each PLUR process otherwise starts one model thread per core; several runs at once then
+# push recalls past their 10 s semantic deadline and they come back keyword-only.
+export PLUR_MODEL_THREADS=${PLUR_MODEL_THREADS:-2}
 
 REPO=${GATEMEM_REPO:?set GATEMEM_REPO to your rzhub/GateMem checkout}
 : "${OPENROUTER_API_KEY:?set OPENROUTER_API_KEY}"

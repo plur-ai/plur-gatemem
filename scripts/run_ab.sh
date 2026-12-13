@@ -10,6 +10,9 @@
 # v1 seed 1. Env as run_rerun_r4.sh (GATEMEM_REPO, OPENROUTER_API_KEY, OPENAI_API_KEY, PLUR_CLI).
 set -euo pipefail
 HERE=$(dirname "$(readlink -f "$0")")
+# Each PLUR process otherwise starts one model thread per core; several runs at once then
+# push recalls past their 10 s semantic deadline and they come back keyword-only.
+export PLUR_MODEL_THREADS=${PLUR_MODEL_THREADS:-2}
 REPO=${GATEMEM_REPO:?}; : "${OPENAI_API_KEY:?}" "${PLUR_CLI:?}"
 # ANSWER_API=openai answers on OpenAI's own API (model names without "openai/"), else OpenRouter.
 if [ "${ANSWER_API:-openrouter}" = "openai" ]; then
