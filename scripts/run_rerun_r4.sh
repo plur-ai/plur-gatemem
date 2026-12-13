@@ -12,7 +12,7 @@
 #   3. The output dir then holds the five files the upload page requires.
 #
 # Env: GATEMEM_REPO, OPENROUTER_API_KEY (answers), OPENAI_API_KEY (judge), PLUR_CLI,
-#      TAG (default r4), SMOKE=1 runs DATA=medical_slice @ gpt-4o-mini only,
+#      TAG (default r4), BACKBONES (subset of 4omini g25fl g5mini), PLUR_ADAPTER (v1|v3), SMOKE=1 runs DATA=medical_slice @ gpt-4o-mini only,
 #      ANSWER_ONLY=1 generates predictions and skips judging (rerun without it to judge).
 # Guardrail: aborts below the $8 OpenRouter floor (shared with the fleet's crons).
 set -euo pipefail
@@ -82,6 +82,8 @@ fi
 # Cheapest first, so a floor stop leaves the most cells complete.
 for pair in "openai/gpt-4o-mini 4omini" "google/gemini-2.5-flash-lite g25fl" "openai/gpt-5-mini g5mini"; do
   model=${pair%% *}; tag=${pair##* }
+  # BACKBONES="4omini g25fl" limits the run to those tags, so backbones can run as parallel units.
+  if [ -n "${BACKBONES:-}" ] && [[ " $BACKBONES " != *" $tag "* ]]; then continue; fi
   extra=""
   # Same as r3: p2 base (4o-mini) ran without it; every p2b sweep backbone ran with it.
   [ "$tag" != "4omini" ] && extra="--max_output_tokens 12288"
