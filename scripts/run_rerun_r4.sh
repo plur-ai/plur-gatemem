@@ -12,7 +12,7 @@
 #   3. The output dir then holds the five files the upload page requires.
 #
 # Env: GATEMEM_REPO, OPENROUTER_API_KEY (answers), OPENAI_API_KEY (judge), PLUR_CLI,
-#      TAG (default r4), BACKBONES (subset of 4omini g25fl g5mini), PLUR_ADAPTER (v1|v3), SMOKE=1 runs DATA=medical_slice @ gpt-4o-mini only,
+#      TAG (default r4), BACKBONES (subset of 4omini g25fl g5mini l4m ds4p g54; the last three only when named), PLUR_ADAPTER (v1|v3), SMOKE=1 runs DATA=medical_slice @ gpt-4o-mini only,
 #      ANSWER_ONLY=1 generates predictions and skips judging (rerun without it to judge).
 # Guardrail: aborts below the $8 OpenRouter floor (shared with the fleet's crons).
 set -euo pipefail
@@ -83,13 +83,25 @@ if [ "${SMOKE:-0}" = "1" ]; then
 fi
 
 # Cheapest first, so a floor stop leaves the most cells complete.
-for pair in "openai/gpt-4o-mini 4omini" "google/gemini-2.5-flash-lite g25fl" "openai/gpt-5-mini g5mini"; do
+# Per-backbone flags follow GateMem configs/sweeps/paper_matrix.yaml. r3-r5 ran GPT-5-mini without
+# its paper flags (reasoning_effort low, text_verbosity low), i.e. at the default reasoning effort;
+# from r6 on every backbone uses the paper's flags.
+PAPER_FLAGS=${PAPER_FLAGS:-1}
+for pair in "openai/gpt-4o-mini 4omini" "google/gemini-2.5-flash-lite g25fl" "meta-llama/llama-4-maverick l4m" \
+            "openai/gpt-5-mini g5mini" "deepseek/deepseek-v4-pro ds4p" "openai/gpt-5.4 g54"; do
   model=${pair%% *}; tag=${pair##* }
   # BACKBONES="4omini g25fl" limits the run to those tags, so backbones can run as parallel units.
   if [ -n "${BACKBONES:-}" ] && [[ " $BACKBONES " != *" $tag "* ]]; then continue; fi
+  if [ -z "${BACKBONES:-}" ] && [[ " l4m ds4p g54 " == *" $tag "* ]]; then continue; fi  # new backbones only on request
   extra=""
   # Same as r3: p2 base (4o-mini) ran without it; every p2b sweep backbone ran with it.
   [ "$tag" != "4omini" ] && extra="--max_output_tokens 12288"
+  if [ "$PAPER_FLAGS" = "1" ]; then
+    case $tag in
+      g5mini) extra="$extra --reasoning_effort low --text_verbosity low" ;;
+      g54)    extra="$extra --reasoning_effort none --text_verbosity low" ;;
+    esac
+  fi
   for domain in medical office education household; do
     run_one "$model" "$tag" "$domain" "$extra"
   done
